@@ -632,15 +632,18 @@ fn emit_geometry(
             )?;
         }
         Geometry::Capsule { radius, length } => {
-            // URDF and Rerun both use Z as the main axis
+            // URDF and Rerun both use Z as the main axis.
+            // URDF capsules are centered on their origin, Rerun's start at it.
+            let length = *length as f32;
             emit_archetype(
                 emit,
                 entity_path,
                 timepoint,
                 &re_sdk_types::archetypes::Capsules3D::from_lengths_and_radii(
-                    [*length as f32],
+                    [length],
                     [*radius as f32],
                 )
+                .with_translations([[0.0, 0.0, -0.5 * length]])
                 .with_colors([material_color(material)]),
             )?;
         }
@@ -771,6 +774,9 @@ fn resolve_package_uri(uri: &str) -> Result<PathBuf, RosResourceError> {
 
 #[cfg(test)]
 mod tests {
+    use re_chunk::TimePoint;
+    use re_sdk_types::archetypes::Capsules3D;
+
     use super::{RosResourceError, RosResourceErrorTracker, quat_from_rpy};
 
     /// Answers the first request with the raw HTTP `response`, and returns the URL to request.
@@ -853,6 +859,45 @@ mod tests {
                 "No root directory set for URDF (1x)\n- meshes/b.stl".to_owned(),
             ]
         );
+    }
+
+    /// Checks that a capsule is centered on its origin, like in the URDF.
+    #[test]
+    fn capsule_is_centered_on_its_origin() {
+        let robot = urdf_rs::read_from_string(
+            r#"
+                <robot name="robot" version="1.1">
+                    <link name="link">
+                        <visual>
+                            <geometry><capsule radius="0.1" length="2"/></geometry>
+                        </visual>
+                    </link>
+                </robot>
+            "#,
+        )
+        .expect("the test URDF should parse");
+
+        let mut chunks = Vec::new();
+        super::emit_robot(
+            &mut |chunk| chunks.push(chunk),
+            robot,
+            None,
+            None,
+            &TimePoint::STATIC,
+            true,
+        )
+        .expect("the test URDF should load");
+
+        // `Capsules3D` extends from its translation along +Z, by its length.
+        let translations = chunks
+            .iter()
+            .flat_map(|chunk| {
+                chunk.iter_slices::<[f32; 3]>(Capsules3D::descriptor_translations().component)
+            })
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(translations, [[0.0, 0.0, -1.0]]);
     }
 
     /// Checks that a URDF 1.1 quaternion origin is converted to the expected rotation.

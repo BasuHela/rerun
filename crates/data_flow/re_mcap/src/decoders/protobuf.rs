@@ -83,9 +83,6 @@ enum ProtobufError {
     #[error("appending to array failed: {0}")]
     AppendFailed(#[from] arrow::error::ArrowError),
 
-    #[error("unknown enum number {0}")]
-    UnknownEnumNumber(i32),
-
     #[error("failed to decode protobuf message: {0}")]
     ProtobufDecoding(#[from] prost_reflect::prost::DecodeError),
 
@@ -349,16 +346,15 @@ fn append_value(
                     expected: "enum",
                     actual: kind.clone(),
                 })?;
-            let value = enum_descriptor
-                .get_value(*x)
-                .ok_or_else(|| ProtobufError::UnknownEnumNumber(*x))?;
+            // Enums are open in proto3, so the number may be missing from the schema.
+            let value = enum_descriptor.get_value(*x);
 
             let struct_builder = downcast_err::<StructBuilder>(builder, val)?;
             let field_builders = struct_builder.field_builders_mut();
 
             // First field is "name" (String).
             downcast_err::<StringBuilder>(field_builders[0].as_mut(), val)?
-                .append_value(value.name());
+                .append_option(value.as_ref().map(|value| value.name()));
 
             // Second field is "value" (Int32).
             downcast_err::<Int32Builder>(field_builders[1].as_mut(), val)?.append_value(*x);
@@ -577,8 +573,7 @@ fn map_entry_fields(map_entry: &MessageDescriptor) -> (Arc<Field>, Arc<Field>) {
 /// could be protobuf schema evolution with different enum values across chunks.
 fn enum_fields() -> Fields {
     // Both children are null when the enum field itself is unset, see `append_null_to_builder`.
-    // Those nulls are always masked by the null on the parent struct, but arrow only requires
-    // that of non-nullable fields, and being explicit costs nothing here.
+    // `name` is also null when the schema does not declare the number, see `append_value`.
     let nullable = true;
 
     Fields::from(vec![
@@ -1693,6 +1688,28 @@ mod integration_tests {
     #[test]
     fn test_field_combinations_without_presence_tracking() {
         test_field_combinations_helper(false, "field_combinations_without_presence_tracking");
+    }
+
+    /// Checks that an enum number missing from the schema keeps its number and gets a null name.
+    #[test]
+    fn test_enum_number_missing_from_schema() {
+        use prost_reflect::Value;
+
+        let (person_name, person_proto) = create_person_descriptor(true);
+        let person_message = create_message_descriptor(vec![person_proto], person_name);
+
+        let messages = [1, 7, 2].map(|status| {
+            let mut msg = DynamicMessage::new(person_message.clone());
+            msg.set_field_by_name("name", Value::String(format!("Person{status}")));
+            msg.set_field_by_name("status", Value::EnumNumber(status));
+            msg
+        });
+
+        assert_decoded_snapshot(
+            &person_message,
+            &messages,
+            "enum_number_missing_from_schema",
+        );
     }
 
     /// This test verifies that we are resilient to decode failures. When messages fail to decode,
